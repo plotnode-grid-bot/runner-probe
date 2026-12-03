@@ -1,0 +1,101 @@
+name: concurrency probe
+
+# How many jobs does this account actually run at once?
+#
+# The documented figure for a Free account is 20 standard-runner jobs, shared
+# across architectures and across every repository of the billing entity. That
+# is a ceiling, not a promise, and sizing a run from it has already cost one
+# wrong estimate (see docs/HANDOFF.md, "Concurrency is measured, not assumed").
+#
+# This job answers the question directly and cheaply: fan out N trivial jobs on
+# one runner label, each sleeping a fixed time, then read the peak overlap from
+# the published job timings:
+#
+#   python3 scripts/peak_concurrency.py <run id>
+#
+# Each job costs about `seconds` of runner time and touches nothing. Start it
+# against an empty queue, or the answer measures the queue instead of the limit.
+# Run x64 and arm64 separately to tell an account-wide limit from a per-label
+# capacity limit: if x64 alone reaches a number well above the arm64 peak, the
+# constraint is arm64 capacity, not the account.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label to probe
+        required: true
+        type: choice
+        options:
+          - x64
+          - arm64
+        default: x64
+      jobs:
+        description: How many trivial jobs to ask for (1 to 40)
+        required: true
+        type: string
+        default: "24"
+      seconds:
+        description: How long each job sleeps, 30 to 300
+        required: true
+        type: string
+        default: "90"
+
+permissions: {}
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+      label: ${{ steps.p.outputs.label }}
+      seconds: ${{ steps.p.outputs.seconds }}
+    steps:
+      - name: Check the inputs
+        id: p
+        env:
+          IN_RUNNER: ${{ inputs.runner }}
+          IN_JOBS: ${{ inputs.jobs }}
+          IN_SECONDS: ${{ inputs.seconds }}
+        run: |
+          set -euo pipefail
+          python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+          import json, os
+          labels = {"x64": "ubuntu-26.04", "arm64": "ubuntu-24.04-arm"}
+          runner = os.environ["IN_RUNNER"]
+          if runner not in labels:
+              raise SystemExit(f"runner must be one of {sorted(labels)}")
+          n = int(os.environ["IN_JOBS"])
+          if not 1 <= n <= 40:
+              raise SystemExit("jobs must be 1 to 40")
+          secs = int(os.environ["IN_SECONDS"])
+          if not 30 <= secs <= 300:
+              raise SystemExit("seconds must be 30 to 300")
+          print(f"label={labels[runner]}")
+          print(f"seconds={secs}")
+          print("matrix=" + json.dumps({"slot": list(range(n))}))
+          EOF
+
+  probe:
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.label }}
+    timeout-minutes: 15
+    permissions: {}
+    strategy:
+      fail-fast: false
+      # No max-parallel on purpose: asking for every job at once is the
+      # measurement. GitHub queues whatever it will not start.
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Hold a runner and say which one it was
+        env:
+          SLOT: ${{ matrix.slot }}
+          SECONDS_TO_HOLD: ${{ needs.plan.outputs.seconds }}
+        run: |
+          set -euo pipefail
+          echo "slot ${SLOT} started $(date -u +%H:%M:%SZ) on $(uname -m), $(nproc) cpus"
+          grep -m1 'model name' /proc/cpuinfo 2>/dev/null || true
+          sleep "$SECONDS_TO_HOLD"
+          echo "slot ${SLOT} finished $(date -u +%H:%M:%SZ)"
